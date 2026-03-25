@@ -1,0 +1,14 @@
+{
+  "name": "eventhall-vercel",
+  "version": "1.0.0",
+  "description": "EventHall booking system — Vercel deployment",
+  "scripts": {
+    "dev": "vercel dev"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.6.1",
+    "mysql2": "^3.6.5",
+    "nodemailer": "^6.9.7"
+  }
+}
