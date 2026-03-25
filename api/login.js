@@ -1,5 +1,5 @@
 // api/login.js
-const { getPool } = require("./_db");
+const { getDb } = require("./_db");
 const { setCors } = require("./_helpers");
 
 module.exports = async (req, res) => {
@@ -11,12 +11,11 @@ module.exports = async (req, res) => {
   if (!email || !password)
     return res.status(400).json({ message: "Email and password are required" });
 
-  const db = getPool();
+  const sql = getDb();
   try {
-    const [rows] = await db.query(
-      "SELECT * FROM users WHERE email=? AND password=?",
-      [email, password]
-    );
+    const rows = await sql`
+      SELECT * FROM users WHERE email = ${email} AND password = ${password}
+    `;
     if (!rows.length)
       return res.status(401).json({ message: "Invalid email or password" });
     const { password: _pw, ...safeUser } = rows[0];

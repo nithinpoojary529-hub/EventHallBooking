@@ -1,39 +1,47 @@
-// api/admin.js — all /api/admin/* routes handled here
-// Vercel route: /api/admin
-// Frontend calls:  /api/admin?action=stats|revenue-chart|hall-stats|bookings|users|messages|recent-bookings|send-message|update-status|delete-booking
-const { getPool } = require("./_db");
+// api/admin.js — all /api/admin/* routes (Neon PostgreSQL version)
+// action= stats | revenue-chart | hall-stats | bookings | users | messages
+//         recent-bookings | send-message | update-status | delete-booking
+const { getDb } = require("./_db");
 const { setCors } = require("./_helpers");
 
 module.exports = async (req, res) => {
   setCors(res);
   if (req.method === "OPTIONS") return res.status(200).end();
 
-  const db     = getPool();
+  const sql    = getDb();
   const action = req.query.action;
 
-  /* ── GET actions ── */
+  /* ── GET ── */
   if (req.method === "GET") {
 
     /* stats */
     if (action === "stats") {
-      const queries = {
-        totalBookings:     "SELECT COUNT(*) AS v FROM bookings",
-        activeBookings:    "SELECT COUNT(*) AS v FROM bookings WHERE status IN ('confirmed','pending')",
-        cancelledBookings: "SELECT COUNT(*) AS v FROM bookings WHERE status='cancelled'",
-        completedBookings: "SELECT COUNT(*) AS v FROM bookings WHERE status='completed'",
-        totalRevenue:      "SELECT COALESCE(SUM(advance_paid),0) AS v FROM bookings WHERE status IN ('confirmed','completed','pending')",
-        totalUsers:        "SELECT COUNT(*) AS v FROM users WHERE role='user'",
-        todayBookings:     "SELECT COUNT(*) AS v FROM bookings WHERE DATE(created_at)=CURDATE()",
-        unreadMessages:    "SELECT COUNT(*) AS v FROM messages WHERE is_read=0",
-        pendingAmount:     "SELECT COALESCE(SUM(remaining_amount),0) AS v FROM bookings WHERE status IN ('confirmed','pending')",
-      };
       try {
-        const result = {};
-        for (const [key, sql] of Object.entries(queries)) {
-          const [rows] = await db.query(sql);
-          result[key] = rows[0].v;
-        }
-        return res.json(result);
+        const [
+          totalB, activeB, cancelledB, completedB,
+          totalRev, totalUsers, todayB, unreadMsg, pendingAmt
+        ] = await Promise.all([
+          sql`SELECT COUNT(*)::int AS v FROM bookings`,
+          sql`SELECT COUNT(*)::int AS v FROM bookings WHERE status IN ('confirmed','pending')`,
+          sql`SELECT COUNT(*)::int AS v FROM bookings WHERE status = 'cancelled'`,
+          sql`SELECT COUNT(*)::int AS v FROM bookings WHERE status = 'completed'`,
+          sql`SELECT COALESCE(SUM(advance_paid),0) AS v FROM bookings WHERE status IN ('confirmed','completed','pending')`,
+          sql`SELECT COUNT(*)::int AS v FROM users WHERE role = 'user'`,
+          sql`SELECT COUNT(*)::int AS v FROM bookings WHERE DATE(created_at) = CURRENT_DATE`,
+          sql`SELECT COUNT(*)::int AS v FROM messages WHERE is_read = false`,
+          sql`SELECT COALESCE(SUM(remaining_amount),0) AS v FROM bookings WHERE status IN ('confirmed','pending')`,
+        ]);
+        return res.json({
+          totalBookings:     totalB[0].v,
+          activeBookings:    activeB[0].v,
+          cancelledBookings: cancelledB[0].v,
+          completedBookings: completedB[0].v,
+          totalRevenue:      parseFloat(totalRev[0].v),
+          totalUsers:        totalUsers[0].v,
+          todayBookings:     todayB[0].v,
+          unreadMessages:    unreadMsg[0].v,
+          pendingAmount:     parseFloat(pendingAmt[0].v),
+        });
       } catch (err) {
         return res.status(500).json({ message: err.message });
       }
@@ -42,24 +50,30 @@ module.exports = async (req, res) => {
     /* revenue-chart */
     if (action === "revenue-chart") {
       try {
-        const [rows] = await db.query(`
-          SELECT DATE_FORMAT(created_at,'%b %Y') AS month,
-                 YEAR(created_at)  AS yr,
-                 MONTH(created_at) AS mo,
-                 COALESCE(SUM(advance_paid),0) AS revenue,
-                 COUNT(*) AS bookings
+        const rows = await sql`
+          SELECT
+            TO_CHAR(created_at, 'Mon YYYY')       AS month,
+            EXTRACT(YEAR  FROM created_at)::int   AS yr,
+            EXTRACT(MONTH FROM created_at)::int   AS mo,
+            COALESCE(SUM(advance_paid),0)         AS revenue,
+            COUNT(*)::int                         AS bookings
           FROM bookings
-          WHERE created_at >= DATE_SUB(NOW(), INTERVAL 12 MONTH)
+          WHERE created_at >= NOW() - INTERVAL '12 months'
             AND status != 'cancelled'
-          GROUP BY yr, mo ORDER BY yr, mo`);
-
+          GROUP BY yr, mo
+          ORDER BY yr, mo
+        `;
         const result = [];
         for (let i = 11; i >= 0; i--) {
           const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - i);
           const yr = d.getFullYear(), mo = d.getMonth() + 1;
           const label = d.toLocaleString("en-IN", { month: "short", year: "numeric" });
           const found = rows.find(r => Number(r.yr) === yr && Number(r.mo) === mo);
-          result.push({ month: label, yr, mo, revenue: found ? parseFloat(found.revenue)||0 : 0, bookings: found ? parseInt(found.bookings)||0 : 0 });
+          result.push({
+            month: label, yr, mo,
+            revenue:  found ? parseFloat(found.revenue)  || 0 : 0,
+            bookings: found ? parseInt(found.bookings)   || 0 : 0,
+          });
         }
         return res.json(result);
       } catch (err) {
@@ -70,44 +84,56 @@ module.exports = async (req, res) => {
     /* hall-stats */
     if (action === "hall-stats") {
       try {
-        const [rows] = await db.query(`
-          SELECT hall_id, COUNT(*) AS total,
-                 SUM(CASE WHEN status='confirmed' THEN 1 ELSE 0 END) AS confirmed,
-                 SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END) AS cancelled,
-                 COALESCE(SUM(CASE WHEN status='confirmed' THEN advance_paid ELSE 0 END),0) AS revenue
-          FROM bookings GROUP BY hall_id ORDER BY total DESC`);
+        const rows = await sql`
+          SELECT
+            hall_id,
+            COUNT(*)::int AS total,
+            SUM(CASE WHEN status='confirmed' THEN 1 ELSE 0 END)::int AS confirmed,
+            SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END)::int AS cancelled,
+            COALESCE(SUM(CASE WHEN status='confirmed' THEN advance_paid ELSE 0 END),0) AS revenue
+          FROM bookings
+          GROUP BY hall_id
+          ORDER BY total DESC
+        `;
         return res.json(rows);
       } catch (err) {
         return res.status(500).json({ message: err.message });
       }
     }
 
-    /* bookings (with filters) */
+    /* bookings with filters */
     if (action === "bookings") {
-      const { status, hall_id, date_from, date_to, search, page = 1, limit = 20, id } = req.query;
-      const where = ["1=1"], params = [];
-      if (id)        { where.push("b.id=?");             params.push(id); }
-      if (status)    { where.push("b.status=?");          params.push(status); }
-      if (hall_id)   { where.push("b.hall_id=?");         params.push(hall_id); }
-      if (date_from) { where.push("b.event_date>=?");     params.push(date_from); }
-      if (date_to)   { where.push("b.event_date<=?");     params.push(date_to); }
+      const { status, hall_id, date_from, date_to, search, page=1, limit=20, id } = req.query;
+      const conds = ["1=1"];
+      const vals  = [];
+      let   p     = 1;
+      if (id)        { conds.push(`b.id = $${p++}`);         vals.push(id); }
+      if (status)    { conds.push(`b.status = $${p++}`);     vals.push(status); }
+      if (hall_id)   { conds.push(`b.hall_id = $${p++}`);   vals.push(hall_id); }
+      if (date_from) { conds.push(`b.event_date >= $${p++}`); vals.push(date_from); }
+      if (date_to)   { conds.push(`b.event_date <= $${p++}`); vals.push(date_to); }
       if (search)    {
-        where.push("(u.name LIKE ? OR b.booking_id LIKE ? OR u.email LIKE ?)");
-        params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+        conds.push(`(u.name ILIKE $${p} OR b.booking_id ILIKE $${p} OR u.email ILIKE $${p})`);
+        vals.push(`%${search}%`); p++;
       }
+      const where  = conds.join(" AND ");
       const offset = (Number(page)-1) * Number(limit);
       try {
-        const [rows] = await db.query(
-          `SELECT b.*,u.name AS user_name,u.email AS user_email,u.phone AS user_phone
-           FROM bookings b JOIN users u ON b.user_id=u.id
-           WHERE ${where.join(" AND ")} ORDER BY b.created_at DESC LIMIT ? OFFSET ?`,
-          [...params, Number(limit), offset]
-        );
-        const [[cnt]] = await db.query(
-          `SELECT COUNT(*) AS total FROM bookings b JOIN users u ON b.user_id=u.id WHERE ${where.join(" AND ")}`,
-          params
-        );
-        return res.json({ bookings: rows, total: cnt.total, page: Number(page), limit: Number(limit) });
+        const { neon: neonRaw } = require("@neondatabase/serverless");
+        const raw = neonRaw(process.env.DATABASE_URL);
+        const [rows, cnt] = await Promise.all([
+          raw(
+            `SELECT b.*,u.name AS user_name,u.email AS user_email,u.phone AS user_phone
+             FROM bookings b JOIN users u ON b.user_id=u.id
+             WHERE ${where} ORDER BY b.created_at DESC LIMIT $${p} OFFSET $${p+1}`,
+            [...vals, Number(limit), offset]
+          ),
+          raw(
+            `SELECT COUNT(*)::int AS total FROM bookings b JOIN users u ON b.user_id=u.id WHERE ${where}`,
+            vals
+          ),
+        ]);
+        return res.json({ bookings: rows, total: cnt[0].total, page: Number(page), limit: Number(limit) });
       } catch (err) {
         return res.status(500).json({ message: err.message });
       }
@@ -116,15 +142,21 @@ module.exports = async (req, res) => {
     /* users */
     if (action === "users") {
       const { search } = req.query;
-      let sql = `SELECT u.*,
-        (SELECT COUNT(*) FROM bookings b WHERE b.user_id=u.id) AS booking_count,
-        (SELECT COALESCE(SUM(b.advance_paid),0) FROM bookings b WHERE b.user_id=u.id AND b.status!='cancelled') AS total_spent
-        FROM users u WHERE u.role='user'`;
-      const params = [];
-      if (search) { sql += " AND (u.name LIKE ? OR u.email LIKE ?)"; params.push(`%${search}%`, `%${search}%`); }
-      sql += " ORDER BY u.created_at DESC";
       try {
-        const [rows] = await db.query(sql, params);
+        const rows = search
+          ? await sql`
+              SELECT u.*,
+                (SELECT COUNT(*)::int FROM bookings b WHERE b.user_id=u.id) AS booking_count,
+                (SELECT COALESCE(SUM(b.advance_paid),0) FROM bookings b WHERE b.user_id=u.id AND b.status!='cancelled') AS total_spent
+              FROM users u WHERE u.role='user'
+                AND (u.name ILIKE ${'%'+search+'%'} OR u.email ILIKE ${'%'+search+'%'})
+              ORDER BY u.created_at DESC`
+          : await sql`
+              SELECT u.*,
+                (SELECT COUNT(*)::int FROM bookings b WHERE b.user_id=u.id) AS booking_count,
+                (SELECT COALESCE(SUM(b.advance_paid),0) FROM bookings b WHERE b.user_id=u.id AND b.status!='cancelled') AS total_spent
+              FROM users u WHERE u.role='user'
+              ORDER BY u.created_at DESC`;
         return res.json(rows);
       } catch (err) {
         return res.status(500).json({ message: err.message });
@@ -134,11 +166,10 @@ module.exports = async (req, res) => {
     /* messages */
     if (action === "messages") {
       try {
-        const [rows] = await db.query(
-          `SELECT m.*,u.name AS user_name,u.email AS user_email
-           FROM messages m JOIN users u ON m.user_id=u.id
-           ORDER BY m.created_at DESC LIMIT 200`
-        );
+        const rows = await sql`
+          SELECT m.*,u.name AS user_name,u.email AS user_email
+          FROM messages m JOIN users u ON m.user_id=u.id
+          ORDER BY m.created_at DESC LIMIT 200`;
         return res.json(rows);
       } catch (err) {
         return res.status(500).json({ message: err.message });
@@ -148,11 +179,10 @@ module.exports = async (req, res) => {
     /* recent-bookings */
     if (action === "recent-bookings") {
       try {
-        const [rows] = await db.query(
-          `SELECT b.*,u.name AS user_name,u.email AS user_email
-           FROM bookings b JOIN users u ON b.user_id=u.id
-           ORDER BY b.created_at DESC LIMIT 10`
-        );
+        const rows = await sql`
+          SELECT b.*,u.name AS user_name,u.email AS user_email
+          FROM bookings b JOIN users u ON b.user_id=u.id
+          ORDER BY b.created_at DESC LIMIT 10`;
         return res.json(rows);
       } catch (err) {
         return res.status(500).json({ message: err.message });
@@ -162,37 +192,33 @@ module.exports = async (req, res) => {
     return res.status(400).json({ message: "Unknown action: " + action });
   }
 
-  /* ── POST actions ── */
+  /* ── POST ── */
   if (req.method === "POST") {
-
-    /* send-message */
     if (action === "send-message") {
       const { booking_id, user_id, subject, body } = req.body;
       if (!user_id || !subject || !body)
         return res.status(400).json({ message: "user_id, subject and body are required" });
       const bId = booking_id || "GENERAL";
       try {
-        const [result] = await db.query(
-          "INSERT INTO messages (booking_id,user_id,subject,body,sent_by) VALUES (?,?,?,?,'admin')",
-          [bId, user_id, subject, body]
-        );
-        return res.json({ message: "Message sent", id: result.insertId });
+        const rows = await sql`
+          INSERT INTO messages (booking_id,user_id,subject,body,sent_by)
+          VALUES (${bId},${user_id},${subject},${body},'admin')
+          RETURNING id`;
+        return res.json({ message: "Message sent", id: rows[0].id });
       } catch (err) {
         return res.status(500).json({ message: err.message });
       }
     }
   }
 
-  /* ── PUT actions ── */
+  /* ── PUT ── */
   if (req.method === "PUT") {
-
-    /* update-status?bookingId=X */
     if (action === "update-status") {
       const { bookingId } = req.query;
-      const { status } = req.body;
+      const { status }    = req.body;
       if (!bookingId) return res.status(400).json({ message: "bookingId required" });
       try {
-        await db.query("UPDATE bookings SET status=? WHERE id=?", [status, bookingId]);
+        await sql`UPDATE bookings SET status=${status} WHERE id=${bookingId}`;
         return res.json({ message: "Status updated" });
       } catch (err) {
         return res.status(500).json({ message: err.message });
@@ -200,15 +226,13 @@ module.exports = async (req, res) => {
     }
   }
 
-  /* ── DELETE actions ── */
+  /* ── DELETE ── */
   if (req.method === "DELETE") {
-
-    /* delete-booking?bookingId=X */
     if (action === "delete-booking") {
       const { bookingId } = req.query;
       if (!bookingId) return res.status(400).json({ message: "bookingId required" });
       try {
-        await db.query("DELETE FROM bookings WHERE id=?", [bookingId]);
+        await sql`DELETE FROM bookings WHERE id=${bookingId}`;
         return res.json({ message: "Booking deleted" });
       } catch (err) {
         return res.status(500).json({ message: err.message });

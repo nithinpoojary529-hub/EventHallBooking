@@ -1,5 +1,5 @@
 // api/cancel-booking.js
-const { getPool }        = require("./_db");
+const { getDb }                    = require("./_db");
 const { setCors, getDeductionPct } = require("./_helpers");
 
 module.exports = async (req, res) => {
@@ -11,12 +11,12 @@ module.exports = async (req, res) => {
   if (!user_id || !booking_id)
     return res.status(400).json({ message: "user_id and booking_id are required" });
 
-  const db = getPool();
+  const sql = getDb();
   try {
-    const [rows] = await db.query(
-      "SELECT * FROM bookings WHERE booking_id=? AND user_id=?",
-      [booking_id, user_id]
-    );
+    const rows = await sql`
+      SELECT * FROM bookings
+      WHERE booking_id = ${booking_id} AND user_id = ${user_id}
+    `;
     if (!rows.length)
       return res.status(404).json({ message: "Booking not found" });
 
@@ -31,18 +31,22 @@ module.exports = async (req, res) => {
       ? Number(refund_amount) : Math.max(0, paid - deduction);
     const cancelId    = "CX-" + Date.now();
 
-    await db.query(
-      `UPDATE bookings SET status='cancelled', cancelled_at=NOW(),
-       cancel_reason=?, cancel_notes=?, refund_amount=?, cancellation_id=?
-       WHERE booking_id=? AND user_id=?`,
-      [reason || "not_specified", notes || "", finalRefund, cancelId, booking_id, user_id]
-    );
+    await sql`
+      UPDATE bookings
+      SET status         = 'cancelled',
+          cancelled_at   = NOW(),
+          cancel_reason  = ${reason || "not_specified"},
+          cancel_notes   = ${notes  || ""},
+          refund_amount  = ${finalRefund},
+          cancellation_id = ${cancelId}
+      WHERE booking_id = ${booking_id} AND user_id = ${user_id}
+    `;
 
     res.json({
-      message:          "Booking cancelled successfully",
-      cancellation_id:  cancelId,
-      refund_amount:    finalRefund,
-      deduction_pct:    deductPct,
+      message:         "Booking cancelled successfully",
+      cancellation_id: cancelId,
+      refund_amount:   finalRefund,
+      deduction_pct:   deductPct,
     });
   } catch (err) {
     res.status(500).json({ message: "Could not cancel: " + err.message });
